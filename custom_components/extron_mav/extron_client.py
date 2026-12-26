@@ -7,6 +7,21 @@ from .const import RESPONSE_TERMINATOR, DEFAULT_TIMEOUT
 
 _LOGGER = logging.getLogger(__name__)
 
+# SIS characters that select which signal a tie command acts on.
+# "%" (video) and "&" (RGBHV) are interchangeable on MAV Plus switchers.
+SIS_VIDEO = "%"
+SIS_AUDIO = "$"
+
+# Names the matrix uses for those signals when it confirms a tie.
+_TIE_CONFIRMATIONS = {
+    SIS_VIDEO: "Vid|RGB",
+    SIS_AUDIO: "Aud",
+}
+
+
+class ExtronCommandError(Exception):
+    """The matrix rejected a command with an SIS error code."""
+
 
 class ExtronClient:
     """Client to communicate with Extron MAV via Telnet."""
@@ -208,6 +223,47 @@ class ExtronClient:
             _LOGGER.error("Failed to tie Input %s to Output %s - response: %s", input_num, output, response)
         
         return success
+
+    async def get_audio_tie(self, output: int) -> int | None:
+        """Get the input whose audio is tied to an output.
+
+        Returns 0 if the output is untied and None if the reply was missing or
+        not understood. Raises ExtronCommandError if the matrix rejects the
+        command, for example because it has no audio.
+        """
+        # Command: output$
+        # Response: the input number, such as "05"
+        response = await self._send_command(f"{output}{SIS_AUDIO}")
+
+        if re.match(r"E\d+", response):
+            raise ExtronCommandError(response)
+
+        match = re.fullmatch(r"\d+", response) or re.fullmatch(
+            rf"Out0*{output}\W*In(\d+)\W*(?:Aud|All)", response, re.IGNORECASE
+        )
+        if not match:
+            _LOGGER.debug("Could not parse audio tie for output %s: '%s'", output, response)
+            return None
+        return int(match.group(match.lastindex or 0))
+
+    async def set_breakaway_tie(self, input_num: int, output: int, signal: str) -> None:
+        """Tie only the video or only the audio of an input to an output.
+
+        signal is SIS_VIDEO or SIS_AUDIO. Input 0 unties that signal.
+        Raises ExtronCommandError if the matrix does not confirm the tie.
+        """
+        # Command: input*output% (video) or input*output$ (audio)
+        # Response: Out##•In##•Vid or Out##•In##•Aud
+        response = await self._send_command(f"{input_num}*{output}{signal}")
+
+        if not re.match(
+            rf"Out0*{output}\W*In0*{input_num}\W*(?:{_TIE_CONFIRMATIONS[signal]})\b",
+            response,
+            re.IGNORECASE,
+        ):
+            raise ExtronCommandError(
+                f"Unexpected reply to {input_num}*{output}{signal}: '{response}'"
+            )
 
     async def get_all_ties(self, num_outputs: int):
         """Get all output ties."""
