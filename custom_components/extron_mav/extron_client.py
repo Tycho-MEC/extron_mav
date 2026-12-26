@@ -3,9 +3,30 @@ import asyncio
 import logging
 import re
 
-from .const import RESPONSE_TERMINATOR, DEFAULT_TIMEOUT
+from .const import (
+    DEFAULT_TIMEOUT,
+    GREETING_QUIET_TIME,
+    PASSWORD_PROMPT,
+    RESPONSE_TERMINATOR,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+# Lines of the greeting: "(c) Copyright 2009, Extron Electronics, ..." and
+# "Tue, 10 Mar 2009 18:12:12". They are never the answer to a command.
+GREETING_LINE = re.compile(r"\(c\)|copyright|[a-z]{3}, +\d", re.IGNORECASE)
+
+
+class ExtronError(Exception):
+    """Base error for the Extron client."""
+
+
+class ExtronConnectionError(ExtronError):
+    """The matrix can't be reached or stopped answering."""
+
+
+class ExtronAuthError(ExtronError):
+    """The matrix needs a password that was missing or not accepted."""
 
 
 class ExtronClient:
@@ -16,150 +37,178 @@ class ExtronClient:
         self.host = host
         self.port = port
         self.password = password
-        self._reader = None
-        self._writer = None
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._buffer = b""
         self._lock = asyncio.Lock()
-        self._connected = False
 
     @property
     def is_connected(self) -> bool:
         """Return connection status."""
-        return self._connected and self._writer is not None
+        return self._writer is not None
 
     async def connect(self):
-        """Connect to the Extron device."""
-        try:
-            _LOGGER.info("Connecting to Extron MAV at %s:%s...", self.host, self.port)
-            
-            self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=DEFAULT_TIMEOUT
-            )
-            
-            # Read copyright message
-            await self._read_until_prompt()
-            
-            # Handle password if needed
-            response = await self._read_response()
-            if "Password:" in response:
-                if not self.password:
-                    _LOGGER.error("Extron MAV requires password but none provided")
-                    raise Exception("Password required but not provided")
-                
-                _LOGGER.debug("Authenticating with password...")
-                await self._send_command_raw(self.password)
-                login_response = await self._read_response()
-                
-                if "Login" not in login_response:
-                    _LOGGER.error("Authentication failed - invalid password")
-                    raise Exception("Invalid password")
-                
-                _LOGGER.info("Successfully authenticated to Extron MAV")
-            
-            self._connected = True
-            _LOGGER.info("Successfully connected to Extron MAV at %s:%s", self.host, self.port)
-            
-        except asyncio.TimeoutError:
-            _LOGGER.error("Connection timeout to Extron MAV at %s:%s", self.host, self.port)
-            raise Exception(f"Timeout connecting to {self.host}:{self.port}")
-        except Exception as err:
-            _LOGGER.error("Failed to connect to Extron MAV at %s:%s - %s", self.host, self.port, err)
-            self._connected = False
-            raise Exception(f"Failed to connect: {err}")
+        """Connect to the Extron device and log in if it asks for a password."""
+        async with self._lock:
+            if not self.is_connected:
+                await self._connect()
 
     async def disconnect(self):
         """Disconnect from the Extron device."""
+        async with self._lock:
+            writer = self._writer
+            self._drop_connection()
+            if writer:
+                try:
+                    async with asyncio.timeout(DEFAULT_TIMEOUT):
+                        await writer.wait_closed()
+                except OSError as err:
+                    _LOGGER.debug("Error during disconnect: %s", err)
+
+    def _drop_connection(self):
+        """Close the connection without waiting, so the next command reopens it."""
         if self._writer:
-            _LOGGER.info("Disconnecting from Extron MAV at %s:%s", self.host, self.port)
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except Exception as err:
-                _LOGGER.warning("Error during disconnect: %s", err)
-            finally:
-                self._reader = None
-                self._writer = None
-                self._connected = False
-                _LOGGER.info("Disconnected from Extron MAV at %s:%s", self.host, self.port)
+            self._writer.close()
+        self._reader = None
+        self._writer = None
+        self._buffer = b""
 
-    async def _ensure_connected(self):
-        """Ensure we have an active connection, reconnect if needed."""
-        if not self.is_connected:
-            _LOGGER.warning("Connection lost to Extron MAV, attempting to reconnect...")
-            try:
-                await self.connect()
-            except Exception as err:
-                _LOGGER.error("Reconnection failed: %s", err)
-                raise
-
-    async def _read_until_prompt(self, timeout: float = DEFAULT_TIMEOUT):
-        """Read until we get a complete response."""
+    async def _connect(self):
+        """Open the connection and log in. The caller holds the lock."""
+        _LOGGER.debug("Connecting to Extron MAV at %s:%s", self.host, self.port)
         try:
-            if not self._reader:
-                raise Exception("Not connected - no reader available")
-            
-            data = await asyncio.wait_for(
-                self._reader.readuntil(RESPONSE_TERMINATOR),
-                timeout=timeout
-            )
-            return data.decode('ascii', errors='ignore').strip()
-        except asyncio.TimeoutError:
-            _LOGGER.warning("Timeout reading from Extron MAV at %s:%s", self.host, self.port)
-            return ""
-        except Exception as err:
-            _LOGGER.error("Error reading from Extron MAV: %s", err)
-            self._connected = False
+            async with asyncio.timeout(DEFAULT_TIMEOUT):
+                self._reader, self._writer = await asyncio.open_connection(
+                    self.host, self.port
+                )
+            await self._log_in()
+        except OSError as err:  # Includes TimeoutError
+            self._drop_connection()
+            raise ExtronConnectionError(
+                f"Can't connect to {self.host}:{self.port}: {err or 'timed out'}"
+            ) from err
+        except BaseException:
+            self._drop_connection()
             raise
+        _LOGGER.debug("Connected to Extron MAV at %s:%s", self.host, self.port)
 
-    async def _read_response(self, timeout: float = DEFAULT_TIMEOUT):
-        """Read a single response from the device, skipping any extra lines."""
-        response = await self._read_until_prompt(timeout)
-        
-        # Sometimes we get timestamps or other messages before the actual response
-        # Keep reading until we get a meaningful response (not a timestamp)
-        retry_count = 0
-        while response and "," in response and "202" in response and retry_count < 3:
-            # Looks like a timestamp, read next line
-            _LOGGER.debug("Skipping timestamp line: %s", response)
-            response = await self._read_until_prompt(timeout)
-            retry_count += 1
-        
-        return response
+    async def _log_in(self):
+        """Read the greeting and answer the password prompt, if there is one.
 
-    async def _send_command_raw(self, command: str):
-        """Send a raw command without reading response (used for password)."""
-        if not self._writer:
-            raise Exception("Not connected")
-        
-        self._writer.write(f"{command}\r\n".encode('ascii'))
+        Nothing marks the end of the greeting when no password is set. So wait
+        only until the matrix goes quiet, then send a harmless query. A matrix
+        that wants a password answers any other entry by repeating the prompt,
+        which means a prompt that came late is still noticed.
+        """
+        try:
+            async with asyncio.timeout(DEFAULT_TIMEOUT):
+                await self._receive()
+        except TimeoutError:
+            _LOGGER.debug("No greeting from %s:%s", self.host, self.port)
+        await self._read_until_quiet()
+
+        if PASSWORD_PROMPT not in self._buffer:
+            self._buffer = b""
+            await self._write("Q")
+            async with asyncio.timeout(DEFAULT_TIMEOUT):
+                if await self._read_line_or_prompt() is not None:
+                    return
+            # Let the prompt for the query arrive too, so that it isn't taken
+            # as a rejection of the password.
+            await self._read_until_quiet()
+
+        if not self.password:
+            raise ExtronAuthError("The matrix requires a password")
+
+        self._buffer = b""
+        await self._write(self.password)
+        async with asyncio.timeout(DEFAULT_TIMEOUT):
+            while (line := await self._read_line_or_prompt()) is not None:
+                if line.startswith("Login"):
+                    return
+        raise ExtronAuthError("The matrix did not accept the password")
+
+    async def _receive(self):
+        """Add the next data from the matrix to the buffer."""
+        data = await self._reader.read(1024)
+        if not data:
+            raise ConnectionResetError("the matrix closed the connection")
+        self._buffer += data
+
+    async def _read_until_quiet(self):
+        """Read until a password prompt, or until nothing more arrives."""
+        try:
+            while PASSWORD_PROMPT not in self._buffer:
+                async with asyncio.timeout(GREETING_QUIET_TIME):
+                    await self._receive()
+        except TimeoutError:
+            pass
+
+    async def _read_line_or_prompt(self) -> str | None:
+        """Return the next line that isn't greeting, or None at a password prompt."""
+        while True:
+            while RESPONSE_TERMINATOR in self._buffer:
+                raw, self._buffer = self._buffer.split(RESPONSE_TERMINATOR, 1)
+                if PASSWORD_PROMPT in raw:
+                    return None
+                line = raw.decode("ascii", errors="ignore").strip()
+                if line and not GREETING_LINE.match(line):
+                    return line
+            # The prompt has no line ending
+            if PASSWORD_PROMPT in self._buffer:
+                return None
+            await self._receive()
+
+    async def _write(self, command: str):
+        """Send one line to the matrix."""
+        self._writer.write(f"{command}\r\n".encode("ascii"))
         await self._writer.drain()
 
-    async def _send_command(self, command: str, expect_response: bool = True):
-        """Send a command to the Extron device with auto-reconnect."""
+    async def _discard_pending(self):
+        """Discard lines that no command asked for, such as change notices.
+
+        Raises ConnectionResetError if the matrix has closed the connection.
+        """
+        try:
+            while True:
+                async with asyncio.timeout(0.01):
+                    await self._receive()
+        except TimeoutError:
+            self._buffer = b""
+
+    async def _send_command(self, command: str) -> str:
+        """Send a command and return the response, reconnecting if needed."""
         async with self._lock:
-            # Ensure we're connected
-            await self._ensure_connected()
-            
+            if self.is_connected:
+                try:
+                    await self._discard_pending()
+                except OSError as err:
+                    _LOGGER.debug("Connection lost, reconnecting: %s", err)
+                    self._drop_connection()
+            if not self.is_connected:
+                await self._connect()
+
             try:
-                _LOGGER.debug("Sending command to Extron MAV: %s", command)
-                self._writer.write(f"{command}\r\n".encode('ascii'))
-                await self._writer.drain()
-                
-                if expect_response:
-                    response = await self._read_response()
-                    _LOGGER.debug("Received response from Extron MAV: %s", response)
-                    
-                    # Check for error responses
-                    if response.startswith("E"):
-                        _LOGGER.warning("Extron MAV returned error: %s", response)
-                    
-                    return response
-                return None
-                
-            except Exception as err:
-                _LOGGER.error("Error sending command to Extron MAV: %s", err)
-                self._connected = False
+                async with asyncio.timeout(DEFAULT_TIMEOUT):
+                    await self._write(command)
+                    response = await self._read_line_or_prompt()
+                if response is None:
+                    raise ConnectionResetError("the matrix asked for a password")
+            except OSError as err:  # Includes TimeoutError
+                self._drop_connection()
+                raise ExtronConnectionError(
+                    f"Lost connection to {self.host}:{self.port}: "
+                    f"{err or 'no response'}"
+                ) from err
+            except BaseException:
+                # A late response must not be read as the answer to the next command
+                self._drop_connection()
                 raise
+
+            _LOGGER.debug("Sent %s, received %s", command, response)
+            if response.startswith("E"):
+                _LOGGER.warning("Extron MAV returned error: %s", response)
+            return response
 
     async def get_info(self):
         """Get device information."""
@@ -216,12 +265,7 @@ class ExtronClient:
 
     async def get_all_ties(self, num_outputs: int):
         """Get all output ties."""
-        ties = {}
-        for output in range(1, num_outputs + 1):
-            try:
-                tied_input = await self.get_output_tie(output)
-                ties[output] = tied_input
-            except Exception as err:
-                _LOGGER.error("Error getting tie for output %s: %s", output, err)
-                ties[output] = 0
-        return ties
+        return {
+            output: await self.get_output_tie(output)
+            for output in range(1, num_outputs + 1)
+        }

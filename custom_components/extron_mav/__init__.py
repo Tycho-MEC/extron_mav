@@ -17,8 +17,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Extron MAV from a config entry."""
     coordinator = ExtronDataUpdateCoordinator(hass, entry)
     
-    # Connect and fetch initial data
-    await coordinator.async_connect()
+    # Connect and fetch initial data. If the matrix can't be reached, this makes
+    # Home Assistant retry the setup later.
     await coordinator.async_config_entry_first_refresh()
     
     hass.data.setdefault(DOMAIN, {})
