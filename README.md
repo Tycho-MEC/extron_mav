@@ -83,7 +83,7 @@ To add a new matrix to Home Assistant:
 * num_outputs - the number of outputs on the matrix
 4. Click submit.
 
-The matrix will be added to Home Assistant as a device with a separate entity for each output.  The currently routed input can be changed from a drop down list.
+The matrix will be added to Home Assistant as a device with a separate entity for each output.  The currently routed input can be changed from a drop down list.  Selecting "None" unties the output, so nothing is routed to it.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
