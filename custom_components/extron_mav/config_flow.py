@@ -26,6 +26,12 @@ class ExtronConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
 
         if user_input is not None:
+            # Check for a duplicate outside the try block, which would catch the abort
+            await self.async_set_unique_id(
+                user_input[CONF_HOST], raise_on_progress=False
+            )
+            self._abort_if_unique_id_configured()
+
             # Test connection
             try:
                 client = ExtronClient(
@@ -38,10 +44,6 @@ class ExtronConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await client.connect()
                 info = await client.get_info()
                 await client.disconnect()
-                
-                # Create unique ID based on host
-                await self.async_set_unique_id(user_input[CONF_HOST])
-                self._abort_if_unique_id_configured()
                 
                 # Add matrix size to config
                 user_input[CONF_NUM_INPUTS] = user_input.get(CONF_NUM_INPUTS, 8)

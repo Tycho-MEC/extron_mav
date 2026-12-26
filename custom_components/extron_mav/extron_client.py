@@ -195,15 +195,10 @@ class ExtronClient:
             return 0  # Untied
 
     async def set_output_tie(self, input_num: int, output: int):
-        """Tie an input to an output (video and audio)."""
+        """Tie an input to an output (video and audio), or untie it with input 0."""
         # Command: input*output!
         # Response: Out##•In##•All
-        if input_num == 0:
-            # For untie, we would need a different command
-            # For now, log a warning - Extron doesn't have a direct "untie" command
-            _LOGGER.warning("Cannot untie output %s - Extron MAV requires an input to be tied", output)
-            return False
-        
+        # Input 0 unties the output
         response = await self._send_command(f"{input_num}*{output}!")
         success = "Out" in response and not response.startswith("E")
         
