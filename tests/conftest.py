@@ -14,7 +14,10 @@ class FakeMatrix:
     """A minimal SIS matrix that answers tie, view tie and info commands."""
 
     def __init__(self):
-        self.ties = {1: 1, 2: 2}
+        self.ties = {1: 1, 2: 2}  # Video
+        self.audio_ties = {1: 1, 2: 2}
+        self.has_audio = True
+        self.reject_ties = False
         self.commands = []
         self.connections = 0
         self.port = None
@@ -30,12 +33,21 @@ class FakeMatrix:
         writer.close()
 
     def reply(self, command):
-        if match := re.fullmatch(r"(\d+)\*(\d+)!", command):
-            input_num, output = map(int, match.groups())
-            self.ties[output] = input_num
-            return f"Out{output:02d} In{input_num:02d} All"
-        if match := re.fullmatch(r"(\d+)%", command):
-            return f"{self.ties[int(match.group(1))]:02d}"
+        if command.endswith("$") and not self.has_audio:
+            return "E10"
+        if match := re.fullmatch(r"(\d+)\*(\d+)([!%$])", command):
+            if self.reject_ties:
+                return "E01"
+            input_num, output = int(match[1]), int(match[2])
+            if match[3] in "!%":
+                self.ties[output] = input_num
+            if match[3] in "!$":
+                self.audio_ties[output] = input_num
+            signal = {"!": "All", "%": "Vid", "$": "Aud"}[match[3]]
+            return f"Out{output:02d} In{input_num:02d} {signal}"
+        if match := re.fullmatch(r"(\d+)([%$])", command):
+            ties = self.ties if match[2] == "%" else self.audio_ties
+            return f"{ties[int(match[1])]:02d}"
         if command == "I":
             return "V2X2 A2X2"
         return "E10"

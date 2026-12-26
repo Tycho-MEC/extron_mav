@@ -83,7 +83,13 @@ To add a new matrix to Home Assistant:
 * num_outputs - the number of outputs on the matrix
 4. Click submit.
 
-The matrix will be added to Home Assistant as a device with a separate entity for each output.  The currently routed input can be changed from a drop down list.  Selecting "None" unties the output, so nothing is routed to it.
+The matrix will be added to Home Assistant as a device with separate entities for each output.  The currently routed input can be changed from a drop down list.  Selecting "None" unties the output, so nothing is routed to it.
+
+Each output has three entities:
+
+* `Output 1` switches video and audio together. If they are on different inputs, it shows the video input.
+* `Output 1 Video` switches only the video.
+* `Output 1 Audio` switches only the audio. It is not created if the matrix rejects audio commands.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -99,7 +105,7 @@ Planned features:
 - [ ] Volume control
     - [ ] Switching audio inputs between +4/-10
     - [ ] Adjustable output gain
-- [ ] Separate switching of audio and video levels
+- [x] Separate switching of audio and video levels
 - [ ] Custom input and output names
 
 See the [open issues](https://github.com/Tycho-MEC/extron_mav/issues) for a full list of proposed features (and known issues).
