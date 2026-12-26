@@ -6,10 +6,11 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN, CONF_NUM_INPUTS, CONF_NUM_OUTPUTS, UPDATE_INTERVAL
-from .extron_client import ExtronClient
+from .extron_client import ExtronAuthError, ExtronClient, ExtronError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,14 +36,6 @@ class ExtronDataUpdateCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=UPDATE_INTERVAL),
         )
 
-    async def async_connect(self):
-        """Connect to the Extron device."""
-        try:
-            await self.client.connect()
-        except Exception as err:
-            _LOGGER.error("Failed to connect to Extron MAV: %s", err)
-            raise
-
     async def async_disconnect(self):
         """Disconnect from the Extron device."""
         await self.client.disconnect()
@@ -53,9 +46,11 @@ class ExtronDataUpdateCoordinator(DataUpdateCoordinator):
             # Get all output ties
             ties = await self.client.get_all_ties(self.num_outputs)
             return {"ties": ties}
-        except Exception as err:
-            _LOGGER.error("Error fetching data from Extron MAV: %s", err)
-            raise UpdateFailed(f"Error communicating with device: {err}")
+        except ExtronAuthError as err:
+            # Retrying the setup won't help until the password is corrected
+            raise ConfigEntryError(str(err)) from err
+        except ExtronError as err:
+            raise UpdateFailed(str(err)) from err
 
     async def async_set_output_tie(self, output: int, input_num: int):
         """Set an output to a specific input."""
@@ -65,6 +60,5 @@ class ExtronDataUpdateCoordinator(DataUpdateCoordinator):
             await asyncio.sleep(0.2)
             # Update the data immediately
             await self.async_request_refresh()
-        except Exception as err:
-            _LOGGER.error("Error setting output tie: %s", err)
-            raise
+        except ExtronError as err:
+            raise HomeAssistantError(f"Could not switch output {output}: {err}") from err
